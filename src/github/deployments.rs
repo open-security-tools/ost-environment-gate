@@ -560,7 +560,20 @@ pub async fn review_deployment_protection_rule(
     if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
         match review_422_reason(&response_body) {
             Some(
+                Review422Reason::NoPendingCustomDeploymentRequests(run_id)
+                | Review422Reason::AmbiguousConcurrentReviewForRun(run_id),
+            ) if deployment_callback_url.run_id() != Some(run_id) => {
+                tracing::warn!(
+                    status = %status,
+                    callback_run_id = ?deployment_callback_url.run_id(),
+                    response_run_id = %run_id,
+                    response_body = %response_body,
+                    "deployment protection review response refers to a different workflow run"
+                );
+            }
+            Some(
                 reason @ (Review422Reason::NoPendingDeploymentRequests
+                | Review422Reason::NoPendingCustomDeploymentRequests(_)
                 | Review422Reason::AlreadyReviewed),
             ) => {
                 tracing::warn!(
@@ -571,7 +584,10 @@ pub async fn review_deployment_protection_rule(
                 );
                 return Ok(());
             }
-            Some(reason @ Review422Reason::AmbiguousConcurrentReview) => {
+            Some(
+                reason @ (Review422Reason::AmbiguousConcurrentReview
+                | Review422Reason::AmbiguousConcurrentReviewForRun(_)),
+            ) => {
                 tracing::warn!(
                     status = %status,
                     reason = %reason,
@@ -677,16 +693,21 @@ struct GithubApiErrorDetail {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Review422Reason {
     NoPendingDeploymentRequests,
+    NoPendingCustomDeploymentRequests(RunId),
     AlreadyReviewed,
     AmbiguousConcurrentReview,
+    AmbiguousConcurrentReviewForRun(RunId),
 }
 
 impl std::fmt::Display for Review422Reason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NoPendingDeploymentRequests => "no_pending_deployment_requests",
+            Self::NoPendingCustomDeploymentRequests(_) => "no_pending_custom_deployment_requests",
             Self::AlreadyReviewed => "already_reviewed",
-            Self::AmbiguousConcurrentReview => "ambiguous_concurrent_review",
+            Self::AmbiguousConcurrentReview | Self::AmbiguousConcurrentReviewForRun(_) => {
+                "ambiguous_concurrent_review"
+            }
         })
     }
 }
@@ -695,13 +716,37 @@ impl std::str::FromStr for Review422Reason {
     type Err = ();
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match normalize_github_error_message(value).as_str() {
+        let normalized = normalize_github_error_message(value);
+
+        match normalized.as_str() {
             "no pending deployment requests to approve or reject" => {
                 Ok(Self::NoPendingDeploymentRequests)
             }
             "deployment protection rule has already been reviewed" => Ok(Self::AlreadyReviewed),
             "there was a problem approving one of the gates" => Ok(Self::AmbiguousConcurrentReview),
-            _ => Err(()),
+            message => {
+                let run_id = message
+                    .strip_prefix("no pending custom deployment requests in workflow run ")
+                    .and_then(|message| message.strip_suffix(" to approve or reject"))
+                    .ok_or(())?;
+                let run_id = if let Some(run_id) = run_id.strip_prefix('`') {
+                    run_id.strip_suffix('`').ok_or(())?
+                } else {
+                    run_id
+                };
+
+                if !run_id.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(());
+                }
+
+                let parsed_run_id = run_id.parse::<u64>().ok().and_then(RunId::new).ok_or(())?;
+
+                if parsed_run_id.to_string() != run_id {
+                    return Err(());
+                }
+
+                Ok(Self::NoPendingCustomDeploymentRequests(parsed_run_id))
+            }
         }
     }
 }
@@ -722,18 +767,53 @@ fn review_422_reason(body: &str) -> Option<Review422Reason> {
 
     let payload: GithubApiErrorResponse = serde_json::from_str(body).ok()?;
 
-    payload
-        .message
-        .iter()
-        .map(String::as_str)
-        .chain(
-            payload
-                .errors
-                .iter()
-                .flatten()
-                .filter_map(|error| error.message.as_deref()),
-        )
-        .find_map(|message| message.parse::<Review422Reason>().ok())
+    let mut recognized_reason = None;
+    let mut custom_run_id = None;
+    let mut ambiguous_concurrent_review = false;
+
+    for message in payload.message.iter().map(String::as_str).chain(
+        payload
+            .errors
+            .iter()
+            .flatten()
+            .filter_map(|error| error.message.as_deref()),
+    ) {
+        match message.parse::<Review422Reason>() {
+            Ok(Review422Reason::NoPendingCustomDeploymentRequests(run_id)) => {
+                if custom_run_id.is_some_and(|previous_run_id| previous_run_id != run_id) {
+                    return None;
+                }
+
+                custom_run_id = Some(run_id);
+            }
+            Ok(Review422Reason::AmbiguousConcurrentReview) => {
+                ambiguous_concurrent_review = true;
+            }
+            Ok(reason) => {
+                if recognized_reason.is_none() {
+                    recognized_reason = Some(reason);
+                }
+            }
+            Err(()) => {
+                if normalize_github_error_message(message)
+                    .starts_with("no pending custom deployment requests")
+                {
+                    return None;
+                }
+            }
+        }
+    }
+
+    if ambiguous_concurrent_review {
+        return Some(custom_run_id.map_or(
+            Review422Reason::AmbiguousConcurrentReview,
+            Review422Reason::AmbiguousConcurrentReviewForRun,
+        ));
+    }
+
+    custom_run_id
+        .map(Review422Reason::NoPendingCustomDeploymentRequests)
+        .or(recognized_reason)
 }
 
 #[cfg(test)]
@@ -742,7 +822,7 @@ mod tests {
         fetch_environment_deployments, fetch_latest_deployment_status,
         has_pending_deployment_protection_rule, review_422_reason, CommitSha,
         DeploymentCallbackUrl, DeploymentId, DeploymentProtectionRulePayload, DeploymentState,
-        RefName, RequestedDeploymentProtection,
+        RefName, RequestedDeploymentProtection, Review422Reason,
     };
     use crate::config::{EnvironmentName, GitRef, Policy};
     use crate::error::AppError;
@@ -1103,6 +1183,167 @@ mod tests {
         .to_string();
 
         assert!(review_422_reason(&body).is_some());
+    }
+
+    #[test]
+    fn idempotent_422_detector_accepts_custom_deployment_errors() {
+        let run_id = 30312345678;
+        let quoted_message = format!(
+            "No pending custom deployment requests in workflow run `{run_id}` to approve or reject"
+        );
+        let unquoted_message = format!(
+            "No pending custom deployment requests in workflow run {run_id} to approve or reject"
+        );
+        let normalized_message = format!(
+            "  No  Pending CUSTOM\tDeployment Requests in Workflow Run `{run_id}` To Approve Or Reject  "
+        );
+
+        for (case, message, is_nested) in [
+            ("quoted run ID", quoted_message.as_str(), false),
+            ("unquoted run ID", unquoted_message.as_str(), false),
+            (
+                "normalized whitespace and case",
+                normalized_message.as_str(),
+                false,
+            ),
+            ("nested error", quoted_message.as_str(), true),
+        ] {
+            let body = if is_nested {
+                json!({
+                    "message": "Validation Failed",
+                    "errors": [{ "message": message }]
+                })
+            } else {
+                json!({ "message": message })
+            }
+            .to_string();
+
+            assert_eq!(
+                review_422_reason(&body),
+                RunId::new(run_id).map(Review422Reason::NoPendingCustomDeploymentRequests),
+                "case: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn idempotent_422_detector_rejects_malformed_custom_deployment_errors() {
+        for message in [
+            "No pending custom deployment requests in workflow run 0 to approve or reject",
+            "No pending custom deployment requests in workflow run 18446744073709551616 to approve or reject",
+            "No pending custom deployment requests in workflow run 030312345678 to approve or reject",
+            "No pending custom deployment requests in workflow run `30312345678 to approve or reject",
+            "No pending custom deployment requests in workflow run +30312345678 to approve or reject",
+            "No pending custom deployment requests in workflow run not-a-run to approve or reject",
+            "No pending custom deployment requests in workflow run `30312345678` to approve or reject again",
+            "No pending custom deployment requests in workflow run `` to approve or reject",
+        ] {
+            let body = json!({ "message": message }).to_string();
+
+            assert_eq!(review_422_reason(&body), None, "message: {message}");
+        }
+    }
+
+    #[test]
+    fn idempotent_422_detector_preserves_custom_errors_over_legacy_errors() {
+        let run_id = 30312345678;
+        let custom_message = format!(
+            "No pending custom deployment requests in workflow run `{run_id}` to approve or reject"
+        );
+        let malformed_message = format!(
+            "No pending custom deployment requests in workflow run `{run_id} to approve or reject"
+        );
+        let legacy_message = "Deployment protection rule has already been reviewed";
+        let expected = RunId::new(run_id).map(Review422Reason::NoPendingCustomDeploymentRequests);
+
+        for (case, top_message, nested_message, expected) in [
+            (
+                "valid top-level custom error",
+                custom_message.as_str(),
+                legacy_message,
+                expected,
+            ),
+            (
+                "valid nested custom error",
+                legacy_message,
+                custom_message.as_str(),
+                expected,
+            ),
+            (
+                "malformed top-level custom error",
+                malformed_message.as_str(),
+                legacy_message,
+                None,
+            ),
+            (
+                "malformed nested custom error",
+                legacy_message,
+                malformed_message.as_str(),
+                None,
+            ),
+        ] {
+            let body = json!({
+                "message": top_message,
+                "errors": [{ "message": nested_message }]
+            })
+            .to_string();
+
+            assert_eq!(review_422_reason(&body), expected, "case: {case}");
+        }
+    }
+
+    #[test]
+    fn idempotent_422_detector_rejects_conflicting_custom_deployment_runs() {
+        for (first_run_id, second_run_id) in [
+            (30312345678_u64, 30312345679_u64),
+            (30312345679, 30312345678),
+        ] {
+            let body = json!({
+                "message": format!(
+                    "No pending custom deployment requests in workflow run `{first_run_id}` to approve or reject"
+                ),
+                "errors": [{
+                    "message": "Deployment protection rule has already been reviewed"
+                }, {
+                    "message": format!(
+                        "No pending custom deployment requests in workflow run {second_run_id} to approve or reject"
+                    )
+                }]
+            })
+            .to_string();
+
+            assert_eq!(
+                review_422_reason(&body),
+                None,
+                "run IDs: {first_run_id}, {second_run_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn idempotent_422_detector_preserves_ambiguous_errors_with_custom_deployment_errors() {
+        for (message, error) in [
+            (
+                "No pending custom deployment requests in workflow run `30312345678` to approve or reject",
+                "There was a problem approving one of the gates",
+            ),
+            (
+                "There was a problem approving one of the gates",
+                "No pending custom deployment requests in workflow run `30312345678` to approve or reject",
+            ),
+        ] {
+            let body = json!({
+                "message": message,
+                "errors": [{ "message": error }]
+            })
+            .to_string();
+
+            assert_eq!(
+                review_422_reason(&body),
+                RunId::new(30312345678).map(Review422Reason::AmbiguousConcurrentReviewForRun),
+                "message: {message}"
+            );
+        }
     }
 
     #[test]

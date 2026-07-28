@@ -1240,7 +1240,23 @@ mod integration_tests {
             .mock_gate_workflow_job("release-gate", "success", RUN_ID, SHA)
             .await;
 
-        harness.mock_review_response(204, None).await;
+        Mock::given(method("POST"))
+            .and(path(review_path()))
+            .respond_with(ResponseTemplate::new(204))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&harness.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(review_path()))
+            .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+                "message": format!(
+                    "No pending custom deployment requests in workflow run `{RUN_ID}` to approve or reject"
+                )
+            })))
+            .expect(2)
+            .mount(&harness.server)
+            .await;
         harness.mock_pending_deployments(false).await;
 
         let mut deliveries = tokio::task::JoinSet::new();
@@ -1547,6 +1563,69 @@ mod integration_tests {
         let paths = harness.received_paths().await;
         assert_path_call_count(&paths, &review_path(), 3);
         assert_path_call_count(&paths, &pending_deployments_path(), 2);
+    }
+
+    #[tokio::test]
+    async fn worker_returns_coalesced_messages_for_run_qualified_422_from_another_run() {
+        let harness = Harness::new().await;
+        harness.mock_installation_token(201).await;
+        harness
+            .mock_workflow_run_path(".github/workflows/release.yml")
+            .await;
+        harness.mock_gate_deployment().await;
+        harness.mock_gate_deployment_status("success").await;
+        harness
+            .mock_gate_workflow_job("release-gate", "success", RUN_ID, SHA)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(review_path()))
+            .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+                "message": format!(
+                    "No pending custom deployment requests in workflow run `{}` to approve or reject",
+                    RUN_ID + 1
+                ),
+                "errors": [{
+                    "message": "There was a problem approving one of the gates"
+                }]
+            })))
+            .expect(1)
+            .mount(&harness.server)
+            .await;
+        harness.mock_pending_deployments(false).await;
+
+        for index in 1..=2 {
+            let mut payload = harness.requested_payload();
+            payload["deployment"]["id"] = json!(5525311100_u64 + index);
+            assert_no_content(
+                &harness
+                    .enqueue(harness.webhook_request_with_delivery(
+                        "deployment_protection_rule",
+                        &payload,
+                        &format!("00000000-0000-4000-8000-{index:012x}"),
+                    ))
+                    .await,
+            );
+        }
+
+        let messages = harness
+            .webhook_config
+            .deployment_review_queue
+            .take_messages();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].group_id, messages[1].group_id);
+        assert_eq!(
+            harness.process_batch(&messages).await,
+            json!({
+                "batchItemFailures": [
+                    { "itemIdentifier": "message-0" },
+                    { "itemIdentifier": "message-1" }
+                ]
+            })
+        );
+
+        let paths = harness.received_paths().await;
+        assert_path_call_count(&paths, &review_path(), 1);
+        assert_path_call_count(&paths, &pending_deployments_path(), 0);
     }
 
     #[tokio::test]
