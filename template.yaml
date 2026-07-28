@@ -42,7 +42,11 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
-      LogGroupName: !Sub /aws/vendedlogs/${AWS::StackName}/http-api
+      LogGroupName: !Sub
+        - /aws/vendedlogs/${AWS::StackName}/${StackInstanceId}/http-api
+        - StackInstanceId: !Select
+            - 2
+            - !Split ['/', !Ref 'AWS::StackId']
       RetentionInDays: 30
 
   WebhookLogGroup:
@@ -50,7 +54,11 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-webhook
+      LogGroupName: !Sub
+        - /ost-environment-gate/${AWS::StackName}/${StackInstanceId}/webhook
+        - StackInstanceId: !Select
+            - 2
+            - !Split ['/', !Ref 'AWS::StackId']
       RetentionInDays: 30
 
   WorkerLogGroup:
@@ -58,7 +66,11 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-worker
+      LogGroupName: !Sub
+        - /ost-environment-gate/${AWS::StackName}/${StackInstanceId}/worker
+        - StackInstanceId: !Select
+            - 2
+            - !Split ['/', !Ref 'AWS::StackId']
       RetentionInDays: 30
 
   DeploymentReviewQueue:
