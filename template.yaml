@@ -282,6 +282,21 @@ Resources:
           DefaultValue: 0
           Unit: Count
 
+  WorkerErrorLogMetric:
+    Type: AWS::Logs::MetricFilter
+    Condition: HasAlarmTopic
+    Properties:
+      LogGroupName: !Ref WorkerLogGroup
+      FilterPattern: >-
+        { ($.level = "ERROR") &&
+          (($.fields.outcome NOT EXISTS) || ($.fields.outcome != "retry")) }
+      MetricTransformations:
+        - MetricNamespace: !Sub ${AWS::StackName}/reviews
+          MetricName: WorkerErrorLogs
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
   DeploymentReviewFailureAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasAlarmTopic
@@ -289,6 +304,22 @@ Resources:
       AlarmDescription: Environment-review batches returned for retry
       Namespace: !Sub ${AWS::StackName}/reviews
       MetricName: FailedReviewBatches
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopicArn
+
+  WorkerErrorLogAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmTopic
+    Properties:
+      AlarmDescription: Worker error logs without a deployment-review retry outcome
+      Namespace: !Sub ${AWS::StackName}/reviews
+      MetricName: WorkerErrorLogs
       Statistic: Sum
       Period: 300
       EvaluationPeriods: 1

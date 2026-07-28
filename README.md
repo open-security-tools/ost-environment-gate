@@ -120,9 +120,9 @@ include the stack instance ID so that existing deployments can be upgraded witho
 Lambda-created log groups and retained logs do not prevent a stack from being recreated.
 
 Set `ALARM_TOPIC_ARN` to an existing SNS topic to enable CloudWatch alarms for webhook and worker
-failures, worker throttling, HTTP API errors, queued reviews, and worker retry logs. Leave
-`ALARM_TOPIC_ARN` unset or empty to deploy logging without alarms. Configure subscriptions on the SNS
-topic to route alarm notifications to their intended recipients.
+failures, worker throttling, HTTP API errors, queued reviews, and separate worker retry and error-log
+metrics. Leave `ALARM_TOPIC_ARN` unset or empty to deploy logging without alarms. Configure
+subscriptions on the SNS topic to route alarm notifications to their intended recipients.
 
 ## Policy
 
