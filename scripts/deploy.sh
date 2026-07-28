@@ -79,5 +79,5 @@ sam deploy \
     "ParameterKey=AppPrivateKeySecretName,ParameterValue=$APP_PRIVATE_KEY_SECRET_NAME" \
     "ParameterKey=AppIdParameterName,ParameterValue=$APP_ID_PARAMETER" \
     "ParameterKey=WebhookSecretParameterName,ParameterValue=$WEBHOOK_SECRET_PARAMETER" \
-    "ParameterKey=AlarmTopicArn,ParameterValue=${ALARM_TOPIC_ARN:-}" \
+    "ParameterKey=AlarmTopicArn,ParameterValue=\"${ALARM_TOPIC_ARN:-}\"" \
   "$@"
