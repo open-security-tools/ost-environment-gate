@@ -26,7 +26,14 @@ Parameters:
     Default: /ost/webhook-secret
   AlarmTopicArn:
     Type: String
-    Description: SNS topic ARN for environment-gate alarm notifications
+    Default: ''
+    Description: Optional SNS topic ARN for environment-gate alarm notifications
+
+Conditions:
+  HasAlarmTopic: !Not
+    - !Equals
+      - !Ref AlarmTopicArn
+      - ''
 
 Resources:
   Api:
@@ -169,6 +176,7 @@ Resources:
 
   WebhookErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmTopic
     Properties:
       AlarmDescription: Lambda errors while receiving environment-gate webhooks
       Namespace: AWS/Lambda
@@ -187,6 +195,7 @@ Resources:
 
   WorkerErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmTopic
     Properties:
       AlarmDescription: Lambda errors while processing environment reviews
       Namespace: AWS/Lambda
@@ -205,6 +214,7 @@ Resources:
 
   WorkerThrottlesAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmTopic
     Properties:
       AlarmDescription: Lambda throttles while processing environment reviews
       Namespace: AWS/Lambda
@@ -223,6 +233,7 @@ Resources:
 
   Api5xxAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmTopic
     Properties:
       AlarmDescription: HTTP API errors while receiving environment-gate webhooks
       Namespace: AWS/ApiGateway
@@ -241,6 +252,7 @@ Resources:
 
   DeploymentReviewQueueAgeAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmTopic
     Properties:
       AlarmDescription: Environment reviews waiting too long to be processed
       Namespace: AWS/SQS
@@ -259,6 +271,7 @@ Resources:
 
   DeploymentReviewFailureMetric:
     Type: AWS::Logs::MetricFilter
+    Condition: HasAlarmTopic
     Properties:
       LogGroupName: !Ref WorkerLogGroup
       FilterPattern: '{ $.fields.outcome = "retry" }'
@@ -271,6 +284,7 @@ Resources:
 
   DeploymentReviewFailureAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmTopic
     Properties:
       AlarmDescription: Environment-review batches returned for retry
       Namespace: !Sub ${AWS::StackName}/reviews
