@@ -13,6 +13,9 @@
 #   APP_PRIVATE_KEY_SECRET_NAME Secrets Manager secret name
 #   WEBHOOK_SECRET_PARAMETER    SSM parameter name for webhook secret
 #
+# Optional .env variables:
+#   ALARM_TOPIC_ARN             SNS topic ARN for environment-gate alarms
+#
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -76,4 +79,5 @@ sam deploy \
     "ParameterKey=AppPrivateKeySecretName,ParameterValue=$APP_PRIVATE_KEY_SECRET_NAME" \
     "ParameterKey=AppIdParameterName,ParameterValue=$APP_ID_PARAMETER" \
     "ParameterKey=WebhookSecretParameterName,ParameterValue=$WEBHOOK_SECRET_PARAMETER" \
+    "ParameterKey=AlarmTopicArn,ParameterValue=\"${ALARM_TOPIC_ARN:-}\"" \
   "$@"

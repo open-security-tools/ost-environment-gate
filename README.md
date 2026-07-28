@@ -110,6 +110,17 @@ Large matrix workflows can request the same protected environment concurrently. 
 serializes and coalesces reviews per repository, workflow run, and environment; failed or partially
 applied reviews are retried durably.
 
+## Observability
+
+The SAM stack retains HTTP API access logs and structured Lambda logs for 30 days. Log group names
+include the stack instance ID so that existing deployments can be upgraded without importing
+Lambda-created log groups and retained logs do not prevent a stack from being recreated.
+
+Set `ALARM_TOPIC_ARN` to an existing SNS topic to enable CloudWatch alarms for webhook and worker
+failures, worker throttling, HTTP API errors, queued reviews, and separate worker retry and error-log
+metrics. Leave `ALARM_TOPIC_ARN` unset or empty to deploy logging without alarms. Configure
+subscriptions on the SNS topic to route alarm notifications to their intended recipients.
+
 ## Policy
 
 The deployment protection rule approves `release` only when all of these checks pass:
