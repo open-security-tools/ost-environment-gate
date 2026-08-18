@@ -295,6 +295,14 @@ mod integration_tests {
         }
 
         async fn process_batch(&self, messages: &[crate::queue::QueuedDeploymentReview]) -> Value {
+            self.process_batch_with_count(messages, 1).await
+        }
+
+        async fn process_batch_with_count(
+            &self,
+            messages: &[crate::queue::QueuedDeploymentReview],
+            receive_count: u32,
+        ) -> Value {
             let event = serde_json::from_value(json!({
                 "Records": messages
                     .iter()
@@ -302,7 +310,7 @@ mod integration_tests {
                     .map(|(index, message)| json!({
                         "messageId": format!("message-{index}"),
                         "body": message.body,
-                        "attributes": { "MessageGroupId": message.group_id },
+                        "attributes": { "MessageGroupId": message.group_id, "ApproximateReceiveCount": receive_count.to_string() },
                     }))
                     .collect::<Vec<_>>()
             }))
@@ -2161,6 +2169,83 @@ mod integration_tests {
         assert_path_call_count(&paths, &deployments_path(), 0);
         assert_path_call_count(&paths, &deployment_statuses_path(), 0);
         assert_path_call_count(&paths, &review_path(), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_reviews_retry_incomplete_gate_evidence_then_stop() {
+        for state in [
+            "missing",
+            "no-status",
+            "queued",
+            "pending",
+            "in_progress",
+            "missing-job",
+            "unfinished-job",
+        ] {
+            let harness = Harness::new().await;
+            harness.mock_installation_token(201).await;
+            harness
+                .mock_workflow_run_path(".github/workflows/release.yml")
+                .await;
+            if state == "missing" {
+                harness.mock_missing_gate_deployment().await;
+            } else {
+                harness.mock_gate_deployment().await;
+                if state == "no-status" {
+                    Mock::given(method("GET"))
+                        .and(path(deployment_statuses_path()))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                        .mount(&harness.server)
+                        .await;
+                } else if state == "missing-job" || state == "unfinished-job" {
+                    harness.mock_gate_deployment_status("success").await;
+                    if state == "missing-job" {
+                        harness.mock_gate_workflow_job_lookup(404).await;
+                    } else {
+                        Mock::given(method("GET")).and(path(workflow_job_path()))
+                            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                                "run_id": RUN_ID, "head_sha": SHA, "name": "release-gate", "conclusion": null
+                            }))).mount(&harness.server).await;
+                    }
+                } else {
+                    harness.mock_gate_deployment_status(state).await;
+                }
+            }
+            harness.mock_review_response(200, None).await;
+            harness.mock_pending_deployments(false).await;
+            harness
+                .enqueue(
+                    harness.webhook_request(
+                        "deployment_protection_rule",
+                        &harness.requested_payload(),
+                    ),
+                )
+                .await;
+            let messages = harness
+                .webhook_config
+                .deployment_review_queue
+                .take_messages();
+            assert_eq!(
+                harness.process_batch_with_count(&messages, 1).await,
+                json!({"batchItemFailures": [{"itemIdentifier": "message-0"}]}),
+                "{state}"
+            );
+            assert_path_call_count(&harness.received_paths().await, &review_path(), 0);
+            assert_eq!(
+                harness.process_batch_with_count(&messages, 5).await,
+                json!({"batchItemFailures": []}),
+                "{state}"
+            );
+            let requests = harness.server.received_requests().await.unwrap();
+            let review = requests
+                .iter()
+                .find(|request| request.url.path() == review_path())
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&review.body).unwrap()["state"],
+                "rejected"
+            );
+        }
     }
 
     #[tokio::test]

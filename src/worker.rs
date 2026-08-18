@@ -30,6 +30,8 @@ struct SqsRecord {
 struct SqsAttributes {
     #[serde(rename = "MessageGroupId")]
     message_group_id: Option<String>,
+    #[serde(rename = "ApproximateReceiveCount")]
+    receive_count: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -48,6 +50,7 @@ struct DeploymentReviewGroup {
     group_id: String,
     requested: RequestedDeploymentProtection,
     messages: Vec<(String, DeploymentReviewMessage)>,
+    receive_count: u32,
 }
 
 pub async fn handle_batch(config: Config, event: SqsEvent) -> Result<SqsBatchResponse, Error> {
@@ -61,6 +64,13 @@ pub async fn handle_batch(config: Config, event: SqsEvent) -> Result<SqsBatchRes
     let mut failed_message_ids = Vec::new();
 
     for record in event.records {
+        let receive_count = record
+            .attributes
+            .as_ref()
+            .and_then(|attributes| attributes.receive_count.as_deref())
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1);
         let actual_group_id = record
             .attributes
             .and_then(|attributes| attributes.message_group_id);
@@ -162,11 +172,13 @@ pub async fn handle_batch(config: Config, event: SqsEvent) -> Result<SqsBatchRes
                 continue;
             }
             group.messages.push((record.message_id, message));
+            group.receive_count = group.receive_count.max(receive_count);
         } else {
             groups.push(DeploymentReviewGroup {
                 group_id,
                 requested,
                 messages: vec![(record.message_id, message)],
+                receive_count,
             });
         }
     }
@@ -195,7 +207,10 @@ pub async fn handle_batch(config: Config, event: SqsEvent) -> Result<SqsBatchRes
 
 async fn process_group(config: Config, group: DeploymentReviewGroup) -> Vec<String> {
     let DeploymentReviewGroup {
-        group_id, messages, ..
+        group_id,
+        messages,
+        receive_count,
+        ..
     } = group;
     let (message_id, message) = messages
         .last()
@@ -210,7 +225,7 @@ async fn process_group(config: Config, group: DeploymentReviewGroup) -> Vec<Stri
     let result = async {
         let body = serde_json::to_vec(&message.payload)
             .map_err(|_| AppError::DeploymentProtectionPayloadInvalid)?;
-        rule::handle_queued_deployment_protection_rule(config, &body).await
+        rule::handle_queued_deployment_protection_rule(config, &body, receive_count).await
     }
     .instrument(span.clone())
     .await;
