@@ -504,13 +504,19 @@ pub async fn fetch_latest_deployment_status(
         .map(|statuses| statuses.into_iter().next())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewSubmissionOutcome {
+    Applied,
+    AlreadyProcessedUnknown,
+}
+
 /// Submits a deployment protection rule review decision back to GitHub.
 pub async fn review_deployment_protection_rule(
     http_client: &reqwest::Client,
     installation_token: &Token,
     deployment_callback_url: &DeploymentCallbackUrl,
     payload: &DeploymentProtectionRuleReviewPayload<'_>,
-) -> Result<(), AppError> {
+) -> Result<ReviewSubmissionOutcome, AppError> {
     let url = deployment_callback_url.as_url().clone();
     let response = github_request(http_client.post(url), installation_token)
         .json(payload)
@@ -524,7 +530,7 @@ pub async fn review_deployment_protection_rule(
         })?;
 
     if response.status().is_success() {
-        return Ok(());
+        return Ok(ReviewSubmissionOutcome::Applied);
     }
 
     let status = response.status();
@@ -580,9 +586,9 @@ pub async fn review_deployment_protection_rule(
                     status = %status,
                     reason = %reason,
                     response_body = %response_body,
-                    "deployment protection review already processed; treating status as success"
+                    "deployment protection review already processed; applied decision is unknown"
                 );
-                return Ok(());
+                return Ok(ReviewSubmissionOutcome::AlreadyProcessedUnknown);
             }
             Some(
                 reason @ (Review422Reason::AmbiguousConcurrentReview

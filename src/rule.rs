@@ -4,8 +4,8 @@ use crate::{
     github::{
         self, Conclusion, DeploymentProtectionRulePayload, DeploymentProtectionRuleReviewPayload,
         DeploymentProtectionRuleReviewState, DeploymentState, DeploymentStatusSummary,
-        GithubApiBase, RefName, Repository, RequestedDeploymentProtection, RunId,
-        WorkflowJobUrlReference, WorkflowRunSummary,
+        GithubApiBase, RefName, Repository, RequestedDeploymentProtection, ReviewSubmissionOutcome,
+        RunId, WorkflowJobUrlReference, WorkflowRunSummary,
     },
 };
 use std::time::Duration;
@@ -57,6 +57,11 @@ pub enum DeploymentProtectionRuleOutcome {
         run_id: RunId,
         environment: EnvironmentName,
         decision: ReleaseProtectionDecision,
+    },
+    AlreadyProcessedUnknown {
+        repository: Repository,
+        run_id: RunId,
+        environment: EnvironmentName,
     },
 }
 
@@ -193,10 +198,16 @@ async fn handle_deployment_protection_rule(
         repository = %requested.repository,
         run_id = *requested.run_id,
         environment = %requested.environment,
-        state = %decision.state,
-        comment = %decision.comment
+        proposed_state = %decision.state,
+        proposed_comment = %decision.comment
     );
-    async {
+    let submission = async {
+        use sha2::{Digest, Sha256};
+        let fingerprint = hex::encode(Sha256::digest(
+            serde_json::to_vec(&decision).map_err(|_| AppError::DeploymentProtectionReviewFailed)?
+        ));
+        tracing::info!(outcome = "submitting", decision_fingerprint = %fingerprint,
+            "submitting deployment protection decision");
         let max_attempts = if verify_pending {
             QUEUED_REVIEW_MAX_ATTEMPTS
         } else {
@@ -249,15 +260,15 @@ async fn handle_deployment_protection_rule(
                         "deployment protection review reported an ambiguous outcome but no deployment remains pending"
                     );
                 }
-                return Ok(());
+                return Ok(review_result.unwrap_or(ReviewSubmissionOutcome::AlreadyProcessedUnknown));
             }
 
-            if review_result.is_ok() {
+            if let Ok(outcome) = review_result {
                 tracing::warn!(
                     attempt,
                     "deployment protection review succeeded while another protection rule remains pending"
                 );
-                return Ok(());
+                return Ok(outcome);
             }
 
             tracing::warn!(
@@ -292,6 +303,14 @@ async fn handle_deployment_protection_rule(
     }
     .instrument(review_span)
     .await?;
+
+    if submission == ReviewSubmissionOutcome::AlreadyProcessedUnknown {
+        return Ok(DeploymentProtectionRuleOutcome::AlreadyProcessedUnknown {
+            repository: requested.repository,
+            run_id: requested.run_id,
+            environment: requested.environment,
+        });
+    }
 
     Ok(DeploymentProtectionRuleOutcome::Reviewed {
         repository: requested.repository,
