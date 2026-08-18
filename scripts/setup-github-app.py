@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -161,8 +162,29 @@ def exchange_code(code: str) -> dict[str, Any]:
         with urllib.request.urlopen(req) as resp:
             return json.loads(resp.read())
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode(errors="replace")
-        raise SetupError(f"code exchange failed ({exc.code}):\n{body}") from exc
+        raise SetupError(f"code exchange failed ({exc.code})") from exc
+
+
+def write_private_file(path: Path, contents: str) -> None:
+    """Replace a credential file atomically without exposing an intermediate file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def validate_credentials(creds: dict[str, Any]) -> None:
+    missing = [name for name in ("client_id", "pem", "webhook_secret") if not creds.get(name)]
+    if missing:
+        raise SetupError(f"incomplete credentials from GitHub; missing: {', '.join(missing)}")
 
 
 def update_env_file(path: Path, updates: dict[str, str]) -> None:
@@ -177,7 +199,7 @@ def update_env_file(path: Path, updates: dict[str, str]) -> None:
                 break
         if not found:
             lines.append(f"{key}={value}")
-    path.write_text("\n".join(lines) + "\n")
+    write_private_file(path, "\n".join(lines) + "\n")
 
 
 def setup(args: argparse.Namespace) -> None:
@@ -234,22 +256,17 @@ def setup(args: argparse.Namespace) -> None:
     code = wait_for_callback(port, json.dumps(manifest), github_url)
     
     creds = exchange_code(code)
+    validate_credentials(creds)
     app_client_id = creds.get("client_id", "")
     app_slug = creds.get("slug", "")
     pem = creds.get("pem", "")
     webhook_secret = creds.get("webhook_secret", "")
 
-    if not app_client_id or not pem or not webhook_secret:
-        raise SetupError(
-            f"incomplete credentials from GitHub:\n{json.dumps(creds, indent=2)}"
-        )
-
     print(f"Created GitHub App {app_slug}")
 
    
     pem_path.parent.mkdir(parents=True, exist_ok=True)
-    pem_path.write_text(pem)
-    pem_path.chmod(0o600)
+    write_private_file(pem_path, pem)
     print(f"Wrote private key to {pem_path.relative_to(ROOT_DIR)}")
 
     update_env_file(env_path, {
