@@ -110,6 +110,20 @@ Large matrix workflows can request the same protected environment concurrently. 
 serializes and coalesces reviews per repository, workflow run, and environment; failed or partially
 applied reviews are retried durably.
 
+## Credential rotation
+
+The webhook refreshes its AWS-backed configuration at least every 60 seconds on active
+instances and fails closed if an expired configuration cannot be refreshed. The worker loads
+credentials for every SQS attempt, so an authentication failure is retried with current values.
+Environment-variable credential overrides remain fixed until the function configuration changes.
+
+For a planned App key rotation, create the replacement key, update Secrets Manager, verify a
+successful review with the replacement, then revoke the old key. For webhook rotation, update
+SSM and the GitHub App setting together, allow the 60-second refresh interval to pass, then
+redeliver any requests rejected during the transition. For urgent revocation, also update both
+Lambda function configurations and wait for the updates to complete; allow in-flight invocations
+to finish before declaring the old credential fully drained.
+
 ## Observability
 
 The SAM stack retains HTTP API access logs and structured Lambda logs for 30 days. Log group names
