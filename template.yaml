@@ -35,6 +35,8 @@ Parameters:
   AppPrivateKeySecretName:
     Type: String
     Description: Secrets Manager secret name containing the GitHub App PEM private key
+    AllowedPattern: '[A-Za-z0-9/_+=.@-]{1,512}'
+    ConstraintDescription: Use a secret name without IAM wildcard characters
   WebhookSecretParameterName:
     Type: String
     Default: /ost/webhook-secret
@@ -186,7 +188,7 @@ Resources:
               Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AppIdParameterName}
             - Effect: Allow
               Action: secretsmanager:GetSecretValue
-              Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AppPrivateKeySecretName}*
+              Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AppPrivateKeySecretName}-??????
 
   WebhookErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
