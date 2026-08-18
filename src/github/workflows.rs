@@ -66,24 +66,32 @@ impl WorkflowJobUrlReference {
     /// Parses a GitHub Actions job URL like `/owner/repo/actions/runs/<run>/job/<job>`.
     pub fn parse(value: &str, github_web_origin: &reqwest::Url) -> Option<Self> {
         let url = reqwest::Url::parse(value).ok()?;
-        if !matches_github_web_origin(&url, github_web_origin) {
+        if !matches_github_web_origin(&url, github_web_origin)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
             return None;
         }
 
         let segments = url.path_segments()?.collect::<Vec<_>>();
 
-        segments.windows(7).find_map(|window| {
-            if window[2] != "actions" || window[3] != "runs" || window[5] != "job" {
-                return None;
-            }
-
-            Some(Self {
-                repository: Repository::try_from((window[0].to_string(), window[1].to_string()))
-                    .ok()?,
-                run_id: window[4].parse::<u64>().ok().and_then(RunId::new)?,
-                job_id: window[6].parse::<u64>().ok().and_then(WorkflowJobId::new)?,
-            })
-        })
+        let [owner, repo, "actions", "runs", run, "job", job] = segments.as_slice() else {
+            return None;
+        };
+        let reference = Self {
+            repository: Repository::try_from((owner.to_string(), repo.to_string())).ok()?,
+            run_id: run.parse::<u64>().ok().and_then(RunId::new)?,
+            job_id: job.parse::<u64>().ok().and_then(WorkflowJobId::new)?,
+        };
+        let expected = github_web_origin
+            .join(&format!(
+                "{}/actions/runs/{}/job/{}",
+                reference.repository, reference.run_id, reference.job_id
+            ))
+            .ok()?;
+        (value == expected.as_str()).then_some(reference)
     }
 }
 
@@ -239,6 +247,34 @@ mod tests {
         );
 
         assert_eq!(reference, None);
+    }
+
+    #[test]
+    fn workflow_job_url_reference_requires_a_canonical_url() {
+        for origin in ["https://github.com/", "https://ghe.example.com:8443/"] {
+            let origin = reqwest::Url::parse(origin).unwrap();
+            let canonical = origin.join("octo/tools/actions/runs/42/job/7").unwrap();
+            assert!(WorkflowJobUrlReference::parse(canonical.as_str(), &origin).is_some());
+            for path in [
+                "prefix/octo/tools/actions/runs/42/job/7",
+                "octo/tools/actions/runs/42/job/7/suffix",
+                "octo/tools/actions/runs/42/job/7/",
+                "octo/tools/actions/runs/042/job/7",
+                "octo/tools/actions/runs/42/job/7?x=1",
+                "octo/tools/actions/runs/42/job/7#fragment",
+            ] {
+                let url = origin.join(path).unwrap();
+                assert!(
+                    WorkflowJobUrlReference::parse(url.as_str(), &origin).is_none(),
+                    "{url}"
+                );
+            }
+            let mut credentials = canonical.clone();
+            credentials.set_username("user").unwrap();
+            assert!(WorkflowJobUrlReference::parse(credentials.as_str(), &origin).is_none());
+            let raw = format!("{}prefix/../octo/tools/actions/runs/42/job/7", origin);
+            assert!(WorkflowJobUrlReference::parse(&raw, &origin).is_none());
+        }
     }
 
     #[tokio::test]
