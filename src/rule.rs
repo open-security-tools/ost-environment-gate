@@ -12,6 +12,8 @@ use std::time::Duration;
 use tracing::Instrument;
 
 const REQUESTED_ACTION: &str = "requested";
+const MAX_GATE_CANDIDATES: usize = 32;
+const CONCURRENT_GATE_READS: usize = 4;
 const QUEUED_REVIEW_MAX_ATTEMPTS: usize = 2;
 const QUEUED_REVIEW_RETRY_DELAY: Duration = Duration::from_secs(2);
 const QUEUED_REVIEW_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -318,63 +320,110 @@ async fn evaluate_gate_deployment_candidates(
     )
     .await?;
 
-    let mut rejection_comment = None;
-
-    for deployment_id in deployment_ids {
-        let Some(status) = github::fetch_latest_deployment_status(
-            http_client,
-            github_api_base,
-            installation_token,
-            &requested.repository,
-            deployment_id,
-        )
-        .await?
-        else {
-            continue;
-        };
-
-        if status.state != DeploymentState::Success {
-            rejection_comment.get_or_insert_with(|| {
-                format!(
-                    "{} deployment status is {}",
-                    policy.release_gate_environment_name(),
-                    status.state
+    let budget_exhausted = deployment_ids.len() > MAX_GATE_CANDIDATES;
+    let mut candidates = deployment_ids
+        .into_iter()
+        .take(MAX_GATE_CANDIDATES)
+        .enumerate();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut rejections = Vec::new();
+    loop {
+        while tasks.len() < CONCURRENT_GATE_READS {
+            let Some((index, deployment_id)) = candidates.next() else {
+                break;
+            };
+            let (client, base, token, requested, policy) = (
+                http_client.clone(),
+                github_api_base.clone(),
+                installation_token.clone(),
+                requested.clone(),
+                policy.clone(),
+            );
+            tasks.spawn(async move {
+                (
+                    index,
+                    evaluate_gate_candidate(
+                        &client,
+                        &base,
+                        &token,
+                        &requested,
+                        &policy,
+                        deployment_id,
+                    )
+                    .await,
                 )
             });
-            continue;
         }
-
-        match validate_successful_gate_deployment_job(
-            http_client,
-            github_api_base,
-            installation_token,
-            requested,
-            policy,
-            &status,
-        )
-        .await?
-        {
-            GateDeploymentValidation::Matched => {
+        let Some(result) = tasks.join_next().await else {
+            break;
+        };
+        let (index, result) = result.map_err(|_| AppError::DeploymentLookupFailed)?;
+        match result? {
+            Some(GateDeploymentValidation::Matched) => {
+                tasks.abort_all();
                 return Ok(ReleaseProtectionDecision::approved(format!(
                     "{} deployment succeeded",
                     policy.release_gate_environment_name()
                 )));
             }
-            GateDeploymentValidation::Rejected(comment) => {
-                rejection_comment.get_or_insert(comment);
-            }
+            Some(GateDeploymentValidation::Rejected(comment)) => rejections.push((index, comment)),
+            None => {}
         }
     }
-
-    Ok(rejection_comment.map_or_else(
-        || {
-            ReleaseProtectionDecision::rejected(format!(
-                "no successful deployment to {} was found",
-                policy.release_gate_environment_name()
-            ))
-        },
-        ReleaseProtectionDecision::rejected,
+    if budget_exhausted {
+        return Err(AppError::DeploymentReviewBudgetExceeded);
+    }
+    rejections.sort_by_key(|(index, _)| *index);
+    Ok(ReleaseProtectionDecision::rejected(
+        rejections
+            .into_iter()
+            .next()
+            .map(|(_, comment)| comment)
+            .unwrap_or_else(|| {
+                format!(
+                    "no successful deployment to {} was found",
+                    policy.release_gate_environment_name()
+                )
+            }),
     ))
+}
+
+async fn evaluate_gate_candidate(
+    http_client: &reqwest::Client,
+    github_api_base: &GithubApiBase,
+    installation_token: &github::Token,
+    requested: &RequestedDeploymentProtection,
+    policy: &Policy,
+    deployment_id: github::DeploymentId,
+) -> Result<Option<GateDeploymentValidation>, AppError> {
+    let Some(status) = github::fetch_latest_deployment_status(
+        http_client,
+        github_api_base,
+        installation_token,
+        &requested.repository,
+        deployment_id,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if status.state != DeploymentState::Success {
+        return Ok(Some(GateDeploymentValidation::Rejected(format!(
+            "{} deployment status is {}",
+            policy.release_gate_environment_name(),
+            status.state
+        ))));
+    }
+    validate_successful_gate_deployment_job(
+        http_client,
+        github_api_base,
+        installation_token,
+        requested,
+        policy,
+        &status,
+    )
+    .await
+    .map(Some)
 }
 
 async fn validate_successful_gate_deployment_job(

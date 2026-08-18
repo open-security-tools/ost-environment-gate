@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::Duration;
 
 use lambda_runtime::Error;
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,14 @@ struct DeploymentReviewGroup {
 }
 
 pub async fn handle_batch(config: Config, event: SqsEvent) -> Result<SqsBatchResponse, Error> {
+    handle_batch_with_timeout(config, event, Duration::from_secs(90)).await
+}
+
+pub(crate) async fn handle_batch_with_timeout(
+    config: Config,
+    event: SqsEvent,
+    timeout: Duration,
+) -> Result<SqsBatchResponse, Error> {
     let all_message_ids = event
         .records
         .iter()
@@ -178,7 +187,7 @@ pub async fn handle_batch(config: Config, event: SqsEvent) -> Result<SqsBatchRes
             continue;
         }
         let config = config.clone();
-        tasks.spawn(async move { process_group(config, group).await });
+        tasks.spawn(async move { process_group(config, group, timeout).await });
     }
     while let Some(result) = tasks.join_next().await {
         failed_message_ids.extend(result?);
@@ -193,7 +202,11 @@ pub async fn handle_batch(config: Config, event: SqsEvent) -> Result<SqsBatchRes
     Ok(failed_batch(failed_message_ids))
 }
 
-async fn process_group(config: Config, group: DeploymentReviewGroup) -> Vec<String> {
+async fn process_group(
+    config: Config,
+    group: DeploymentReviewGroup,
+    timeout: Duration,
+) -> Vec<String> {
     let DeploymentReviewGroup {
         group_id, messages, ..
     } = group;
@@ -207,13 +220,17 @@ async fn process_group(config: Config, group: DeploymentReviewGroup) -> Vec<Stri
         group_id = %group_id,
         coalesced_messages = messages.len()
     );
-    let result = async {
-        let body = serde_json::to_vec(&message.payload)
-            .map_err(|_| AppError::DeploymentProtectionPayloadInvalid)?;
-        rule::handle_queued_deployment_protection_rule(config, &body).await
-    }
-    .instrument(span.clone())
-    .await;
+    let result = tokio::time::timeout(
+        timeout,
+        async {
+            let body = serde_json::to_vec(&message.payload)
+                .map_err(|_| AppError::DeploymentProtectionPayloadInvalid)?;
+            rule::handle_queued_deployment_protection_rule(config, &body).await
+        }
+        .instrument(span.clone()),
+    )
+    .await
+    .unwrap_or(Err(AppError::DeploymentReviewBudgetExceeded));
 
     match result {
         Ok(DeploymentProtectionRuleOutcome::Reviewed {
