@@ -109,6 +109,8 @@ Requests to the following GitHub routes are expected:
 Large matrix workflows can request the same protected environment concurrently. The FIFO queue
 serializes and coalesces reviews per repository, workflow run, and environment; failed or partially
 applied reviews are retried durably.
+Missing or still-running gate evidence is retried without submitting a review. On the fifth
+SQS receive, unresolved evidence is rejected; terminal policy mismatches still reject immediately.
 
 ## Observability
 

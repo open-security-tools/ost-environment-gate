@@ -13,6 +13,7 @@ use tracing::Instrument;
 
 const REQUESTED_ACTION: &str = "requested";
 const QUEUED_REVIEW_MAX_ATTEMPTS: usize = 2;
+const GATE_EVIDENCE_MAX_RECEIVES: u32 = 5;
 const QUEUED_REVIEW_RETRY_DELAY: Duration = Duration::from_secs(2);
 const QUEUED_REVIEW_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
@@ -63,6 +64,7 @@ pub enum DeploymentProtectionRuleOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GateDeploymentValidation {
     Matched,
+    NotReady(String),
     Rejected(String),
 }
 
@@ -88,21 +90,29 @@ pub async fn handle_deployment_protection_rule_webhook(
     config: Config,
     body: &[u8],
 ) -> Result<DeploymentProtectionRuleOutcome, AppError> {
-    handle_deployment_protection_rule(config, body, false).await
+    handle_deployment_protection_rule(config, body, false, false).await
 }
 
 /// Evaluates a queued deployment protection request, submits one review, and verifies completion.
 pub async fn handle_queued_deployment_protection_rule(
     config: Config,
     body: &[u8],
+    receive_count: u32,
 ) -> Result<DeploymentProtectionRuleOutcome, AppError> {
-    handle_deployment_protection_rule(config, body, true).await
+    handle_deployment_protection_rule(
+        config,
+        body,
+        true,
+        receive_count < GATE_EVIDENCE_MAX_RECEIVES,
+    )
+    .await
 }
 
 async fn handle_deployment_protection_rule(
     config: Config,
     body: &[u8],
     verify_pending: bool,
+    retry_not_ready: bool,
 ) -> Result<DeploymentProtectionRuleOutcome, AppError> {
     let payload: DeploymentProtectionRulePayload =
         serde_json::from_slice(body).map_err(|_| AppError::DeploymentProtectionPayloadInvalid)?;
@@ -183,6 +193,7 @@ async fn handle_deployment_protection_rule(
                 &installation_token.token,
                 &requested,
                 &config.policy,
+                retry_not_ready,
             )
             .await?
         }
@@ -307,6 +318,7 @@ async fn evaluate_gate_deployment_candidates(
     installation_token: &github::Token,
     requested: &RequestedDeploymentProtection,
     policy: &Policy,
+    retry_not_ready: bool,
 ) -> Result<ReleaseProtectionDecision, AppError> {
     let deployment_ids = github::fetch_environment_deployments(
         http_client,
@@ -319,6 +331,7 @@ async fn evaluate_gate_deployment_candidates(
     .await?;
 
     let mut rejection_comment = None;
+    let mut not_ready = deployment_ids.is_empty();
 
     for deployment_id in deployment_ids {
         let Some(status) = github::fetch_latest_deployment_status(
@@ -330,10 +343,15 @@ async fn evaluate_gate_deployment_candidates(
         )
         .await?
         else {
+            not_ready = true;
             continue;
         };
 
         if status.state != DeploymentState::Success {
+            not_ready |= matches!(
+                status.state,
+                DeploymentState::Queued | DeploymentState::Pending | DeploymentState::InProgress
+            );
             rejection_comment.get_or_insert_with(|| {
                 format!(
                     "{} deployment status is {}",
@@ -363,7 +381,15 @@ async fn evaluate_gate_deployment_candidates(
             GateDeploymentValidation::Rejected(comment) => {
                 rejection_comment.get_or_insert(comment);
             }
+            GateDeploymentValidation::NotReady(comment) => {
+                not_ready = true;
+                rejection_comment.get_or_insert(comment);
+            }
         }
+    }
+
+    if not_ready && retry_not_ready {
+        return Err(AppError::DeploymentEvidenceNotReady);
     }
 
     Ok(rejection_comment.map_or_else(
@@ -454,7 +480,7 @@ async fn validate_successful_gate_deployment_job(
     )
     .await?
     else {
-        return Ok(GateDeploymentValidation::Rejected(format!(
+        return Ok(GateDeploymentValidation::NotReady(format!(
             "{} deployment status references missing workflow job {}",
             policy.release_gate_environment_name(),
             reference.job_id
@@ -480,14 +506,19 @@ async fn validate_successful_gate_deployment_job(
     }
 
     if job.conclusion != Some(Conclusion::Success) {
-        return Ok(GateDeploymentValidation::Rejected(format!(
+        let comment = format!(
             "{} deployment job {} concluded with {}",
             policy.release_gate_environment_name(),
             job.name,
             job.conclusion
                 .map(|conclusion| conclusion.as_str())
                 .unwrap_or("no conclusion")
-        )));
+        );
+        return Ok(if job.conclusion.is_none() {
+            GateDeploymentValidation::NotReady(comment)
+        } else {
+            GateDeploymentValidation::Rejected(comment)
+        });
     }
 
     if let Some(expected_job_name) = policy.release_gate_job_name() {
