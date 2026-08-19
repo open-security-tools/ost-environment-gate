@@ -69,7 +69,7 @@ pub use deployments::{
     has_pending_deployment_protection_rule, review_deployment_protection_rule,
     DeploymentProtectionRulePayload, DeploymentProtectionRuleReviewPayload,
     DeploymentProtectionRuleReviewState, DeploymentState, DeploymentStatusSummary, RefName,
-    RequestedDeploymentProtection,
+    RequestedDeploymentProtection, ReviewSubmissionOutcome,
 };
 pub use repositories::{Repository, RepositoryId};
 pub use tokens::{create_app_jwt, mint_installation_token, InstallationId, Token};

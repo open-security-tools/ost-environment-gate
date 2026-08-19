@@ -234,6 +234,20 @@ async fn process_group(config: Config, group: DeploymentReviewGroup) -> Vec<Stri
             });
             Vec::new()
         }
+        Ok(DeploymentProtectionRuleOutcome::AlreadyProcessedUnknown {
+            repository,
+            run_id,
+            environment,
+        }) => {
+            span.in_scope(|| {
+                tracing::info!(
+                    outcome = "already_processed_unknown", repository = %repository,
+                    run_id = *run_id, environment = %environment,
+                    "review is no longer actionable; previously applied decision is unknown"
+                )
+            });
+            Vec::new()
+        }
         Ok(DeploymentProtectionRuleOutcome::Ignored { action }) => {
             span.in_scope(|| tracing::info!(outcome = "ignored", action = %action));
             Vec::new()

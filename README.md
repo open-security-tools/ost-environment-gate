@@ -109,6 +109,10 @@ Requests to the following GitHub routes are expected:
 Large matrix workflows can request the same protected environment concurrently. The FIFO queue
 serializes and coalesces reviews per repository, workflow run, and environment; failed or partially
 applied reviews are retried durably.
+Review logs distinguish a confirmed submission from `already_processed_unknown`. A duplicate
+response or an environment that is no longer pending does not prove which earlier decision GitHub
+retained. The proposed decision fingerprint is logged before submission for correlation; it is not
+proof that GitHub applied that decision.
 
 ## Observability
 

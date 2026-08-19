@@ -1629,6 +1629,51 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn completed_reviews_do_not_claim_an_unproven_decision() {
+        for (status, message, known) in [
+            (204, "", true),
+            (
+                422,
+                "No pending deployment requests to approve or reject",
+                false,
+            ),
+            (422, "There was a problem approving one of the gates", false),
+            (503, "temporarily unavailable", false),
+        ] {
+            let harness = Harness::new().await;
+            harness.mock_installation_token(201).await;
+            let mut payload = harness.requested_payload();
+            payload["ref"] = json!("refs/heads/other");
+            Mock::given(method("POST"))
+                .and(path(review_path()))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(json!({"message": message})),
+                )
+                .expect(1)
+                .mount(&harness.server)
+                .await;
+            harness.mock_pending_deployments(false).await;
+            let outcome = crate::rule::handle_queued_deployment_protection_rule(
+                harness.config.clone(),
+                &serde_json::to_vec(&payload).unwrap(),
+            )
+            .await
+            .unwrap();
+            if known {
+                assert!(matches!(
+                    outcome,
+                    crate::rule::DeploymentProtectionRuleOutcome::Reviewed { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    crate::rule::DeploymentProtectionRuleOutcome::AlreadyProcessedUnknown { .. }
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn worker_accepts_an_ambiguous_review_when_no_environment_remains_pending() {
         let harness = Harness::new().await;
         harness.mock_installation_token(201).await;
