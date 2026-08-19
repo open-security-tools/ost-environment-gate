@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::{
     error::AppError,
-    github::{github_api_url, github_request, send_github_request, GithubApiBase},
+    github::{github_api_url, github_request, GithubApiBase},
 };
 
 id_type!(InstallationId);
@@ -118,17 +118,16 @@ pub async fn mint_installation_token(
         "permissions": permissions,
     });
 
-    // TODO: Revisit retries here. This endpoint is non-idempotent, so retrying after
-    // an ambiguous transport failure can mint multiple valid installation tokens.
-    let response = send_github_request(
-        github_request(http_client.post(url), app_jwt).json(&payload),
-        "installation token request",
-    )
-    .await
-    .map_err(|error| {
-        tracing::error!(?error, "installation token request failed");
-        AppError::GithubAccessTokenRequestFailed
-    })?;
+    // Token creation is non-idempotent. Let the enclosing queued operation retry
+    // instead of repeating a POST whose outcome may be unknown.
+    let response = github_request(http_client.post(url), app_jwt)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| {
+            tracing::error!(?error, "installation token request failed");
+            AppError::GithubAccessTokenRequestFailed
+        })?;
 
     match response.status().as_u16() {
         201 => response.json::<InstallationToken>().await.map_err(|error| {
@@ -162,6 +161,54 @@ mod tests {
 
     fn test_base_url(server: &MockServer) -> GithubApiBase {
         GithubApiBase::try_from(server.uri()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn token_creation_does_not_retry_server_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(mint_installation_token(
+            &test_http_client(),
+            &test_base_url(&server),
+            "jwt",
+            123,
+            &[42],
+            json!({ "actions": "read" }),
+        )
+        .await
+        .is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn token_creation_does_not_retry_timeouts() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(201).set_delay(std::time::Duration::from_millis(100)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(10))
+            .build()
+            .unwrap();
+        assert!(mint_installation_token(
+            &client,
+            &test_base_url(&server),
+            "jwt",
+            123,
+            &[42],
+            json!({}),
+        )
+        .await
+        .is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
