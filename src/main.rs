@@ -1909,6 +1909,85 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn candidate_budget_retries_without_submitting_a_partial_decision() {
+        let harness = Harness::new().await;
+        harness.mock_installation_token(201).await;
+        harness
+            .mock_workflow_run_path(".github/workflows/release.yml")
+            .await;
+        harness
+            .mock_gate_deployments(&(1..=33).collect::<Vec<_>>())
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(
+                r"/deployments/[0-9]+/statuses$",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"state": "failure"}])))
+            .expect(32)
+            .mount(&harness.server)
+            .await;
+        let error = crate::rule::handle_queued_deployment_protection_rule(
+            harness.config.clone(),
+            &serde_json::to_vec(&harness.requested_payload()).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::error::AppError::DeploymentReviewBudgetExceeded
+        ));
+        assert_path_call_count(&harness.received_paths().await, &review_path(), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_returns_only_the_group_that_exceeds_its_deadline() {
+        let harness = Harness::new().await;
+        harness.mock_installation_token(201).await;
+        Mock::given(method("GET"))
+            .and(path(workflow_run_path()))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(2)))
+            .mount(&harness.server)
+            .await;
+        harness.mock_review_response(204, None).await;
+        harness.mock_pending_deployments(false).await;
+        let mut payload = harness.requested_payload();
+        harness
+            .enqueue(harness.webhook_request("deployment_protection_rule", &payload))
+            .await;
+        payload["environment"] = json!("other");
+        harness
+            .enqueue(harness.webhook_request_with_delivery(
+                "deployment_protection_rule",
+                &payload,
+                "00000000-0000-4000-8000-000000000002",
+            ))
+            .await;
+        let messages = harness
+            .webhook_config
+            .deployment_review_queue
+            .take_messages();
+        let event = serde_json::from_value(
+            json!({"Records": messages.iter().enumerate().map(|(index, message)| json!({
+            "messageId": format!("message-{index}"), "body": message.body,
+            "attributes": {"MessageGroupId": message.group_id}
+        })).collect::<Vec<_>>()}),
+        )
+        .unwrap();
+        let result = crate::worker::handle_batch_with_timeout(
+            harness.config.clone(),
+            event,
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({"batchItemFailures": [{"itemIdentifier": "message-0"}]})
+        );
+        assert_path_call_count(&harness.received_paths().await, &review_path(), 1);
+    }
+
+    #[tokio::test]
     async fn worker_returns_malformed_fifo_records_without_calling_github() {
         let harness = Harness::new().await;
         let event = serde_json::from_value(json!({

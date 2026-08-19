@@ -43,6 +43,8 @@ pub enum AppError {
     WorkflowJobLookupFailed,
     #[error("github deployment lookup failed")]
     DeploymentLookupFailed,
+    #[error("deployment review work budget exhausted")]
+    DeploymentReviewBudgetExceeded,
     #[error("deployment review queue is not configured")]
     DeploymentReviewQueueNotConfigured,
     #[error("deployment review queue is unavailable")]
@@ -77,6 +79,7 @@ impl AppError {
             Self::WorkflowRunLookupFailed => "workflow_run_lookup_failed",
             Self::WorkflowJobLookupFailed => "workflow_job_lookup_failed",
             Self::DeploymentLookupFailed => "deployment_lookup_failed",
+            Self::DeploymentReviewBudgetExceeded => "deployment_review_budget_exceeded",
             Self::DeploymentReviewQueueNotConfigured => "deployment_review_queue_not_configured",
             Self::DeploymentReviewQueueUnavailable => "deployment_review_queue_unavailable",
             Self::DeploymentProtectionReviewFailed => "deployment_protection_review_failed",
@@ -107,7 +110,9 @@ impl AppError {
             }
             Self::InstallationNotFound => StatusCode::FORBIDDEN,
             Self::InstallationTokenRequestInvalid => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::DeploymentReviewQueueUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::DeploymentReviewQueueUnavailable | Self::DeploymentReviewBudgetExceeded => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::GithubAccessTokenRequestFailed
             | Self::WorkflowRunLookupFailed
             | Self::WorkflowJobLookupFailed

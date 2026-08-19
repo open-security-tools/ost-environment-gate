@@ -109,6 +109,9 @@ Requests to the following GitHub routes are expected:
 Large matrix workflows can request the same protected environment concurrently. The FIFO queue
 serializes and coalesces reviews per repository, workflow run, and environment; failed or partially
 applied reviews are retried durably.
+Each group has a 90-second work deadline. Gate lookup examines at most 32 candidates with at
+most four concurrent candidate reads; an incomplete scan is retried without submitting a decision.
+Completed independent groups can still be acknowledged when another group reaches its deadline.
 
 ## Observability
 
