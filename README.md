@@ -84,6 +84,9 @@ uploads an immutable artifact before the separate publishing job acquires AWS cr
 The former `scripts/deploy.sh` combined local build/deploy flow is retired. Do not build an
 unreviewed checkout in a session with deployment credentials or GitHub App secrets. Custom
 builds need a separate credentialless build environment and a reviewed artifact handoff.
+Local credential uploads require `EXPECTED_AWS_ACCOUNT_ID` and `EXPECTED_AWS_REGION` in the
+literal configuration file. `scripts/deploy-secrets.sh` checks the active AWS identity and region
+before writing and asks for confirmation; use `--yes` only for an intentional noninteractive run.
 
 ## Webhook
 
