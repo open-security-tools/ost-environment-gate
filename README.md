@@ -76,6 +76,15 @@ The minimal manifest for the GitHub App is:
 
 The GitHub App requires the minimum permissions to perform this action.
 
+## Installation and publishing
+
+Install a reviewed version of `ost-environment-gate` from the AWS Serverless Application
+Repository. Maintainers publish versions with `.github/workflows/publish.yml`; its build job
+uploads an immutable artifact before the separate publishing job acquires AWS credentials.
+The former `scripts/deploy.sh` combined local build/deploy flow is retired. Do not build an
+unreviewed checkout in a session with deployment credentials or GitHub App secrets. Custom
+builds need a separate credentialless build environment and a reviewed artifact handoff.
+
 ## Webhook
 
 The webhook API is implemented in Rust and deployed as Lambda functions via AWS SAM.
