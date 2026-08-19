@@ -1,0 +1,5 @@
+[advisories]
+# rsa is used only to generate local test fixtures. The runtime uses ring-backed
+# jsonwebtoken; scripts/check-runtime-dependencies.py enforces that rsa stays out
+# of the production graph. Remove this exception when rsa has a patched release.
+ignore = ["RUSTSEC-2023-0071"]

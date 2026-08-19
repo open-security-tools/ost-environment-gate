@@ -18,6 +18,24 @@ env:
   RUSTUP_MAX_RETRIES: 10
 
 jobs:
+  dependency-audit:
+    name: dependency audit
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853
+        with:
+          fallback: none
+          tool: cargo-audit@0.22.2
+      - run: python3 scripts/test-runtime-dependencies.py
+      - run: python3 scripts/check-runtime-dependencies.py
+      - run: cargo audit --deny yanked
+
   zizmor:
     name: "zizmor"
     timeout-minutes: 10
