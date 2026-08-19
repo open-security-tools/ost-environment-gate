@@ -63,6 +63,7 @@ mod config;
 mod error;
 mod github;
 mod queue;
+mod refresh;
 mod response;
 mod rule;
 mod worker;
@@ -76,21 +77,28 @@ async fn main() -> Result<(), Error> {
         .init();
 
     if std::env::var("HANDLER_MODE").as_deref() == Ok("worker") {
-        let config = config::Config::load().await?;
         return lambda_runtime::run(lambda_runtime::service_fn(
             move |event: lambda_runtime::LambdaEvent<worker::SqsEvent>| {
-                let config = config.clone();
-                async move { worker::handle_batch(config, event.payload).await }
+                async move {
+                    // Each SQS attempt reloads AWS-backed credentials, including after
+                    // an authentication failure in an earlier attempt.
+                    let config = config::Config::load().await?;
+                    worker::handle_batch(config, event.payload).await
+                }
             },
         ))
         .await;
     }
 
-    let config = config::WebhookConfig::load().await?;
+    let config = std::sync::Arc::new(refresh::Refreshing::new(
+        config::WebhookConfig::load().await?,
+        std::time::Duration::from_secs(60),
+    ));
 
     run(service_fn(move |request: Request| {
         let config = config.clone();
         async move {
+            let config = config.get(config::WebhookConfig::load).await?;
             match handle_request(config, request).await {
                 Ok(response) => Ok::<Response<Body>, Error>(response.into_response()),
                 Err(error) => Ok::<Response<Body>, Error>(error.into_response()),
