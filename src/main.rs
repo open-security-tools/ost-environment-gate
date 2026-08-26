@@ -472,7 +472,7 @@ mod integration_tests {
                 .and(path(deployments_path()))
                 .and(query_param("environment", "release-gate"))
                 .and(query_param("sha", SHA))
-                .and(query_param("per_page", "100"))
+                .and(query_param("per_page", "20"))
                 .respond_with(
                     ResponseTemplate::new(200).set_body_json(
                         deployment_ids
@@ -490,7 +490,7 @@ mod integration_tests {
                 .and(path(deployments_path()))
                 .and(query_param("environment", "release-gate"))
                 .and(query_param("sha", SHA))
-                .and(query_param("per_page", "100"))
+                .and(query_param("per_page", "20"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
                 .mount(&self.server)
                 .await;
@@ -501,7 +501,7 @@ mod integration_tests {
                 .and(path(deployments_path()))
                 .and(query_param("environment", "release-gate"))
                 .and(query_param("sha", SHA))
-                .and(query_param("per_page", "100"))
+                .and(query_param("per_page", "20"))
                 .respond_with(ResponseTemplate::new(status))
                 .mount(&self.server)
                 .await;

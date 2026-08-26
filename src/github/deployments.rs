@@ -11,9 +11,8 @@ use crate::{
 };
 
 const REQUESTED_ACTION: &str = "requested";
-const DEPLOYMENTS_PER_PAGE: usize = 100;
-const DEPLOYMENTS_PER_PAGE_QUERY: &str = "100";
-const MAX_ENVIRONMENT_DEPLOYMENT_PAGES: usize = 10;
+const MAX_ENVIRONMENT_DEPLOYMENT_CANDIDATES: usize = 20;
+const MAX_ENVIRONMENT_DEPLOYMENT_CANDIDATES_QUERY: &str = "20";
 
 /// Mirrors the inbound `deployment_protection_rule` webhook payload shape from GitHub.
 ///
@@ -377,83 +376,57 @@ pub async fn fetch_environment_deployments(
     sha: &CommitSha,
 ) -> Result<Vec<DeploymentId>, AppError> {
     let url = github_api_url(github_api_base, &format!("repos/{repository}/deployments"))?;
-    let mut page = 1;
-    let mut deployment_ids = Vec::new();
+    let response = send_github_request(
+        github_request(http_client.get(url), installation_token).query(&[
+            ("environment", environment.as_str()),
+            ("sha", sha.as_str()),
+            ("per_page", MAX_ENVIRONMENT_DEPLOYMENT_CANDIDATES_QUERY),
+        ]),
+        "deployment lookup",
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(
+            ?error,
+            %repository,
+            %environment,
+            %sha,
+            "deployment lookup failed"
+        );
+        AppError::DeploymentLookupFailed
+    })?;
 
-    loop {
-        let page_param = page.to_string();
+    if !response.status().is_success() {
+        tracing::error!(
+            status = %response.status(),
+            %repository,
+            %environment,
+            %sha,
+            "unexpected deployment lookup status"
+        );
+        return Err(AppError::DeploymentLookupFailed);
+    }
 
-        let response = send_github_request(
-            github_request(http_client.get(url.clone()), installation_token).query(&[
-                ("environment", environment.as_str()),
-                ("sha", sha.as_str()),
-                ("per_page", DEPLOYMENTS_PER_PAGE_QUERY),
-                ("page", page_param.as_str()),
-            ]),
-            "deployment lookup",
-        )
+    response
+        .json::<Vec<DeploymentSummary>>()
         .await
+        .map(|deployments| {
+            deployments
+                .into_iter()
+                .take(MAX_ENVIRONMENT_DEPLOYMENT_CANDIDATES)
+                .map(|deployment| deployment.id)
+                .collect()
+        })
         .map_err(|error| {
             tracing::error!(
                 ?error,
                 %repository,
                 %environment,
                 %sha,
-                page,
-                "deployment lookup failed"
+                "failed to decode deployment lookup response"
             );
             AppError::DeploymentLookupFailed
-        })?;
-
-        if !response.status().is_success() {
-            tracing::error!(
-                status = %response.status(),
-                %repository,
-                %environment,
-                %sha,
-                page,
-                "unexpected deployment lookup status"
-            );
-            return Err(AppError::DeploymentLookupFailed);
-        }
-
-        let deployments = response
-            .json::<Vec<DeploymentSummary>>()
-            .await
-            .map_err(|error| {
-                tracing::error!(
-                    ?error,
-                    %repository,
-                    %environment,
-                    %sha,
-                    page,
-                    "failed to decode deployment lookup response"
-                );
-                AppError::DeploymentLookupFailed
-            })?;
-
-        let page_len = deployments.len();
-        deployment_ids.extend(deployments.into_iter().map(|deployment| deployment.id));
-
-        if page_len < DEPLOYMENTS_PER_PAGE {
-            break;
-        }
-
-        page += 1;
-        if page > MAX_ENVIRONMENT_DEPLOYMENT_PAGES {
-            tracing::warn!(
-                %repository,
-                %environment,
-                %sha,
-                max_pages = MAX_ENVIRONMENT_DEPLOYMENT_PAGES,
-                total_deployments = deployment_ids.len(),
-                "deployment lookup pagination limit reached"
-            );
-            break;
-        }
-    }
-
-    Ok(deployment_ids)
+        })
 }
 
 /// Fetches the latest status for a deployment.
@@ -1398,8 +1371,7 @@ mod tests {
             .and(path("/repos/octo/tools/deployments"))
             .and(query_param("environment", "release-gate"))
             .and(query_param("sha", "abc123"))
-            .and(query_param("per_page", "100"))
-            .and(query_param("page", "1"))
+            .and(query_param("per_page", "20"))
             .and(header("authorization", "Bearer installation-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
                 { "id": 42 },
@@ -1429,28 +1401,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_environment_deployments_follows_pagination() {
+    async fn fetch_environment_deployments_caps_candidates() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/repos/octo/tools/deployments"))
             .and(query_param("environment", "release-gate"))
             .and(query_param("sha", "abc123"))
-            .and(query_param("per_page", "100"))
-            .and(query_param("page", "1"))
+            .and(query_param("per_page", "20"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json((1..=100).map(|id| json!({ "id": id })).collect::<Vec<_>>()),
+                    .set_body_json((1..=25).map(|id| json!({ "id": id })).collect::<Vec<_>>()),
             )
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/repos/octo/tools/deployments"))
-            .and(query_param("environment", "release-gate"))
-            .and(query_param("sha", "abc123"))
-            .and(query_param("per_page", "100"))
-            .and(query_param("page", "2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "id": 101 }])))
             .mount(&server)
             .await;
 
@@ -1465,12 +1426,9 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(deployment_ids.len(), 101);
+        assert_eq!(deployment_ids.len(), 20);
         assert_eq!(deployment_ids.first(), Some(&DeploymentId::new(1).unwrap()));
-        assert_eq!(
-            deployment_ids.last(),
-            Some(&DeploymentId::new(101).unwrap())
-        );
+        assert_eq!(deployment_ids.last(), Some(&DeploymentId::new(20).unwrap()));
     }
 
     #[tokio::test]
@@ -1480,8 +1438,7 @@ mod tests {
             .and(path("/repos/octo/tools/deployments"))
             .and(query_param("environment", "release-gate"))
             .and(query_param("sha", "abc123"))
-            .and(query_param("per_page", "100"))
-            .and(query_param("page", "1"))
+            .and(query_param("per_page", "20"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
             .mount(&server)
             .await;
