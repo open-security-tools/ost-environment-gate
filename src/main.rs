@@ -79,8 +79,11 @@ async fn main() -> Result<(), Error> {
         let config = config::Config::load().await?;
         return lambda_runtime::run(lambda_runtime::service_fn(
             move |event: lambda_runtime::LambdaEvent<worker::SqsEvent>| {
-                let config = config.clone();
-                async move { worker::handle_batch(config, event.payload).await }
+                let mut config = config.clone();
+                async move {
+                    config.refresh_aws_credentials().await?;
+                    worker::handle_batch(config, event.payload).await
+                }
             },
         ))
         .await;
@@ -89,8 +92,11 @@ async fn main() -> Result<(), Error> {
     let config = config::WebhookConfig::load().await?;
 
     run(service_fn(move |request: Request| {
-        let config = config.clone();
+        let mut config = config.clone();
         async move {
+            if request.method() == Method::POST && request.uri().path() == "/github/webhook" {
+                config.refresh_aws_credentials().await?;
+            }
             match handle_request(config, request).await {
                 Ok(response) => Ok::<Response<Body>, Error>(response.into_response()),
                 Err(error) => Ok::<Response<Body>, Error>(error.into_response()),
@@ -249,12 +255,14 @@ mod integration_tests {
                 app_private_key: test_app_private_key().to_string().try_into().unwrap(),
                 github_api_base: server.uri().try_into().unwrap(),
                 http_client: config::build_http_client().unwrap(),
+                app_private_key_secret: None,
             };
 
             let webhook_config = config::WebhookConfig {
                 webhook_secret: WEBHOOK_SECRET.to_string().try_into().unwrap(),
                 github_api_base: server.uri().try_into().unwrap(),
                 deployment_review_queue: crate::queue::DeploymentReviewQueue::in_memory(),
+                webhook_secret_parameter: None,
             };
 
             Self {

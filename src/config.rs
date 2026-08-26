@@ -199,10 +199,10 @@ impl AppPrivateKey {
             .and_then(Self::try_from)
     }
 
-    async fn from_secrets_manager(secrets: &SecretsManagerClient) -> Result<Self, Error> {
-        let secret_id = env::var("APP_PRIVATE_KEY_SECRET_NAME")
-            .or_else(|_| env::var("APP_PRIVATE_KEY_SECRET_ARN"))
-            .map_err(|_| AppError::AppPrivateKeyNotConfigured)?;
+    async fn from_secrets_manager(
+        secrets: &SecretsManagerClient,
+        secret_id: &str,
+    ) -> Result<Self, Error> {
         let response = secrets
             .get_secret_value()
             .secret_id(secret_id)
@@ -237,9 +237,7 @@ impl WebhookSecret {
             .and_then(Self::try_from)
     }
 
-    async fn from_ssm(ssm: &SsmClient) -> Result<Self, Error> {
-        let parameter_name = env::var("WEBHOOK_SECRET_PARAMETER")
-            .map_err(|_| AppError::WebhookSecretNotConfigured)?;
+    async fn from_ssm(ssm: &SsmClient, parameter_name: &str) -> Result<Self, Error> {
         let response = ssm
             .get_parameter()
             .name(parameter_name)
@@ -382,6 +380,7 @@ pub struct Config {
     pub app_private_key: AppPrivateKey,
     pub github_api_base: GithubApiBase,
     pub http_client: reqwest::Client,
+    pub(crate) app_private_key_secret: Option<(SecretsManagerClient, String)>,
 }
 
 #[derive(Clone)]
@@ -389,6 +388,7 @@ pub struct WebhookConfig {
     pub webhook_secret: WebhookSecret,
     pub github_api_base: GithubApiBase,
     pub deployment_review_queue: DeploymentReviewQueue,
+    pub(crate) webhook_secret_parameter: Option<(SsmClient, String)>,
 }
 
 pub(crate) fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
@@ -412,10 +412,15 @@ impl Config {
             Err(AppError::AppIdNotConfigured) => AppId::from_ssm(&ssm).await?,
             Err(error) => return Err(error.into()),
         };
-        let app_private_key = match AppPrivateKey::from_env() {
-            Ok(app_private_key) => app_private_key,
+        let (app_private_key, app_private_key_secret) = match AppPrivateKey::from_env() {
+            Ok(app_private_key) => (app_private_key, None),
             Err(AppError::AppPrivateKeyNotConfigured) => {
-                AppPrivateKey::from_secrets_manager(&secrets).await?
+                let secret_id = env::var("APP_PRIVATE_KEY_SECRET_NAME")
+                    .or_else(|_| env::var("APP_PRIVATE_KEY_SECRET_ARN"))
+                    .map_err(|_| AppError::AppPrivateKeyNotConfigured)?;
+                let app_private_key =
+                    AppPrivateKey::from_secrets_manager(&secrets, &secret_id).await?;
+                (app_private_key, Some((secrets, secret_id)))
             }
             Err(error) => return Err(error.into()),
         };
@@ -428,7 +433,16 @@ impl Config {
             app_private_key,
             github_api_base,
             http_client,
+            app_private_key_secret,
         })
+    }
+
+    /// Refreshes a private key loaded from AWS Secrets Manager.
+    pub async fn refresh_aws_credentials(&mut self) -> Result<(), Error> {
+        if let Some((secrets, secret_id)) = &self.app_private_key_secret {
+            self.app_private_key = AppPrivateKey::from_secrets_manager(secrets, secret_id).await?;
+        }
+        Ok(())
     }
 }
 
@@ -437,9 +451,14 @@ impl WebhookConfig {
     pub async fn load() -> Result<Self, Error> {
         let shared_config = aws_config::load_defaults(BehaviorVersion::latest()).await;
         let ssm = SsmClient::new(&shared_config);
-        let webhook_secret = match WebhookSecret::from_env() {
-            Ok(webhook_secret) => webhook_secret,
-            Err(AppError::WebhookSecretNotConfigured) => WebhookSecret::from_ssm(&ssm).await?,
+        let (webhook_secret, webhook_secret_parameter) = match WebhookSecret::from_env() {
+            Ok(webhook_secret) => (webhook_secret, None),
+            Err(AppError::WebhookSecretNotConfigured) => {
+                let parameter_name = env::var("WEBHOOK_SECRET_PARAMETER")
+                    .map_err(|_| AppError::WebhookSecretNotConfigured)?;
+                let webhook_secret = WebhookSecret::from_ssm(&ssm, &parameter_name).await?;
+                (webhook_secret, Some((ssm, parameter_name)))
+            }
             Err(error) => return Err(error.into()),
         };
 
@@ -449,7 +468,16 @@ impl WebhookConfig {
             deployment_review_queue: DeploymentReviewQueue::from_env(SqsClient::new(
                 &shared_config,
             ))?,
+            webhook_secret_parameter,
         })
+    }
+
+    /// Refreshes a webhook secret loaded from AWS Systems Manager.
+    pub async fn refresh_aws_credentials(&mut self) -> Result<(), Error> {
+        if let Some((ssm, parameter_name)) = &self.webhook_secret_parameter {
+            self.webhook_secret = WebhookSecret::from_ssm(ssm, parameter_name).await?;
+        }
+        Ok(())
     }
 }
 
