@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::{
     error::AppError,
-    github::{github_api_url, github_request, send_github_request, GithubApiBase},
+    github::{github_api_url, github_request, GithubApiBase},
 };
 
 id_type!(InstallationId);
@@ -118,17 +118,14 @@ pub async fn mint_installation_token(
         "permissions": permissions,
     });
 
-    // TODO: Revisit retries here. This endpoint is non-idempotent, so retrying after
-    // an ambiguous transport failure can mint multiple valid installation tokens.
-    let response = send_github_request(
-        github_request(http_client.post(url), app_jwt).json(&payload),
-        "installation token request",
-    )
-    .await
-    .map_err(|error| {
-        tracing::error!(?error, "installation token request failed");
-        AppError::GithubAccessTokenRequestFailed
-    })?;
+    let response = github_request(http_client.post(url), app_jwt)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| {
+            tracing::error!(?error, "installation token request failed");
+            AppError::GithubAccessTokenRequestFailed
+        })?;
 
     match response.status().as_u16() {
         201 => response.json::<InstallationToken>().await.map_err(|error| {
