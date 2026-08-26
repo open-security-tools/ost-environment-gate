@@ -12,6 +12,8 @@ use crate::{
     rule::{self, DeploymentProtectionRuleOutcome},
 };
 
+const INCOMPLETE_EVIDENCE_MAX_RECEIVE_COUNT: u32 = 3;
+
 #[derive(Debug, Deserialize)]
 pub struct SqsEvent {
     #[serde(rename = "Records")]
@@ -30,6 +32,8 @@ struct SqsRecord {
 struct SqsAttributes {
     #[serde(rename = "MessageGroupId")]
     message_group_id: Option<String>,
+    #[serde(rename = "ApproximateReceiveCount")]
+    approximate_receive_count: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -47,6 +51,7 @@ struct SqsBatchItemFailure {
 struct DeploymentReviewGroup {
     group_id: String,
     requested: RequestedDeploymentProtection,
+    receive_count: u32,
     messages: Vec<(String, DeploymentReviewMessage)>,
 }
 
@@ -61,9 +66,15 @@ pub async fn handle_batch(config: Config, event: SqsEvent) -> Result<SqsBatchRes
     let mut failed_message_ids = Vec::new();
 
     for record in event.records {
-        let actual_group_id = record
-            .attributes
-            .and_then(|attributes| attributes.message_group_id);
+        let (actual_group_id, receive_count) = record.attributes.map_or((None, 1), |attributes| {
+            let receive_count = attributes
+                .approximate_receive_count
+                .as_deref()
+                .and_then(|count| count.parse::<u32>().ok())
+                .filter(|count| *count > 0)
+                .unwrap_or(1);
+            (attributes.message_group_id, receive_count)
+        });
         let Some(body) = record.body else {
             tracing::error!(message_id = %record.message_id, "deployment review message is missing a body");
             if !mark_failed_group(
@@ -161,11 +172,13 @@ pub async fn handle_batch(config: Config, event: SqsEvent) -> Result<SqsBatchRes
                 failed_message_ids.push(record.message_id);
                 continue;
             }
+            group.receive_count = group.receive_count.max(receive_count);
             group.messages.push((record.message_id, message));
         } else {
             groups.push(DeploymentReviewGroup {
                 group_id,
                 requested,
+                receive_count,
                 messages: vec![(record.message_id, message)],
             });
         }
@@ -195,7 +208,10 @@ pub async fn handle_batch(config: Config, event: SqsEvent) -> Result<SqsBatchRes
 
 async fn process_group(config: Config, group: DeploymentReviewGroup) -> Vec<String> {
     let DeploymentReviewGroup {
-        group_id, messages, ..
+        group_id,
+        receive_count,
+        messages,
+        ..
     } = group;
     let (message_id, message) = messages
         .last()
@@ -205,12 +221,18 @@ async fn process_group(config: Config, group: DeploymentReviewGroup) -> Vec<Stri
         message_id = %message_id,
         delivery_id = %message.delivery_id,
         group_id = %group_id,
+        receive_count,
         coalesced_messages = messages.len()
     );
     let result = async {
         let body = serde_json::to_vec(&message.payload)
             .map_err(|_| AppError::DeploymentProtectionPayloadInvalid)?;
-        rule::handle_queued_deployment_protection_rule(config, &body).await
+        rule::handle_queued_deployment_protection_rule(
+            config,
+            &body,
+            receive_count < INCOMPLETE_EVIDENCE_MAX_RECEIVE_COUNT,
+        )
+        .await
     }
     .instrument(span.clone())
     .await;
