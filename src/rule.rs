@@ -64,6 +64,7 @@ pub enum DeploymentProtectionRuleOutcome {
 enum GateDeploymentValidation {
     Matched,
     Rejected(String),
+    Incomplete(String),
 }
 
 impl ReleaseProtectionState {
@@ -88,21 +89,23 @@ pub async fn handle_deployment_protection_rule_webhook(
     config: Config,
     body: &[u8],
 ) -> Result<DeploymentProtectionRuleOutcome, AppError> {
-    handle_deployment_protection_rule(config, body, false).await
+    handle_deployment_protection_rule(config, body, false, false).await
 }
 
 /// Evaluates a queued deployment protection request, submits one review, and verifies completion.
 pub async fn handle_queued_deployment_protection_rule(
     config: Config,
     body: &[u8],
+    defer_incomplete_evidence: bool,
 ) -> Result<DeploymentProtectionRuleOutcome, AppError> {
-    handle_deployment_protection_rule(config, body, true).await
+    handle_deployment_protection_rule(config, body, true, defer_incomplete_evidence).await
 }
 
 async fn handle_deployment_protection_rule(
     config: Config,
     body: &[u8],
     verify_pending: bool,
+    defer_incomplete_evidence: bool,
 ) -> Result<DeploymentProtectionRuleOutcome, AppError> {
     let payload: DeploymentProtectionRulePayload =
         serde_json::from_slice(body).map_err(|_| AppError::DeploymentProtectionPayloadInvalid)?;
@@ -183,6 +186,7 @@ async fn handle_deployment_protection_rule(
                 &installation_token.token,
                 &requested,
                 &config.policy,
+                defer_incomplete_evidence,
             )
             .await?
         }
@@ -307,6 +311,7 @@ async fn evaluate_gate_deployment_candidates(
     installation_token: &github::Token,
     requested: &RequestedDeploymentProtection,
     policy: &Policy,
+    defer_incomplete_evidence: bool,
 ) -> Result<ReleaseProtectionDecision, AppError> {
     let deployment_ids = github::fetch_environment_deployments(
         http_client,
@@ -319,6 +324,7 @@ async fn evaluate_gate_deployment_candidates(
     .await?;
 
     let mut rejection_comment = None;
+    let mut incomplete = deployment_ids.is_empty();
 
     for deployment_id in deployment_ids {
         let Some(status) = github::fetch_latest_deployment_status(
@@ -330,18 +336,36 @@ async fn evaluate_gate_deployment_candidates(
         )
         .await?
         else {
+            incomplete = true;
             continue;
         };
 
-        if status.state != DeploymentState::Success {
-            rejection_comment.get_or_insert_with(|| {
-                format!(
-                    "{} deployment status is {}",
-                    policy.release_gate_environment_name(),
-                    status.state
-                )
-            });
-            continue;
+        match status.state {
+            DeploymentState::InProgress
+            | DeploymentState::Pending
+            | DeploymentState::Queued
+            | DeploymentState::Unknown => {
+                incomplete = true;
+                rejection_comment.get_or_insert_with(|| {
+                    format!(
+                        "{} deployment status is {}",
+                        policy.release_gate_environment_name(),
+                        status.state
+                    )
+                });
+                continue;
+            }
+            DeploymentState::Error | DeploymentState::Failure | DeploymentState::Inactive => {
+                rejection_comment.get_or_insert_with(|| {
+                    format!(
+                        "{} deployment status is {}",
+                        policy.release_gate_environment_name(),
+                        status.state
+                    )
+                });
+                continue;
+            }
+            DeploymentState::Success => {}
         }
 
         match validate_successful_gate_deployment_job(
@@ -363,7 +387,15 @@ async fn evaluate_gate_deployment_candidates(
             GateDeploymentValidation::Rejected(comment) => {
                 rejection_comment.get_or_insert(comment);
             }
+            GateDeploymentValidation::Incomplete(comment) => {
+                incomplete = true;
+                rejection_comment.get_or_insert(comment);
+            }
         }
+    }
+
+    if incomplete && defer_incomplete_evidence {
+        return Err(AppError::DeploymentEvidenceIncomplete);
     }
 
     Ok(rejection_comment.map_or_else(
@@ -419,7 +451,7 @@ async fn validate_successful_gate_deployment_job(
         }
         (Some(reference), Some(_)) | (Some(reference), None) | (None, Some(reference)) => reference,
         (None, None) => {
-            return Ok(GateDeploymentValidation::Rejected(format!(
+            return Ok(GateDeploymentValidation::Incomplete(format!(
                 "{} deployment status is missing a valid actions job url",
                 policy.release_gate_environment_name()
             )));
@@ -454,7 +486,7 @@ async fn validate_successful_gate_deployment_job(
     )
     .await?
     else {
-        return Ok(GateDeploymentValidation::Rejected(format!(
+        return Ok(GateDeploymentValidation::Incomplete(format!(
             "{} deployment status references missing workflow job {}",
             policy.release_gate_environment_name(),
             reference.job_id
@@ -476,6 +508,14 @@ async fn validate_successful_gate_deployment_job(
             policy.release_gate_environment_name(),
             job.head_sha,
             requested.sha.as_str()
+        )));
+    }
+
+    if job.conclusion.is_none() {
+        return Ok(GateDeploymentValidation::Incomplete(format!(
+            "{} deployment job {} concluded with no conclusion",
+            policy.release_gate_environment_name(),
+            job.name
         )));
     }
 

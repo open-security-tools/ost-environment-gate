@@ -295,6 +295,14 @@ mod integration_tests {
         }
 
         async fn process_batch(&self, messages: &[crate::queue::QueuedDeploymentReview]) -> Value {
+            self.process_batch_with_receive_count(messages, 1).await
+        }
+
+        async fn process_batch_with_receive_count(
+            &self,
+            messages: &[crate::queue::QueuedDeploymentReview],
+            receive_count: u32,
+        ) -> Value {
             let event = serde_json::from_value(json!({
                 "Records": messages
                     .iter()
@@ -302,7 +310,10 @@ mod integration_tests {
                     .map(|(index, message)| json!({
                         "messageId": format!("message-{index}"),
                         "body": message.body,
-                        "attributes": { "MessageGroupId": message.group_id },
+                        "attributes": {
+                            "MessageGroupId": message.group_id,
+                            "ApproximateReceiveCount": receive_count.to_string(),
+                        },
                     }))
                     .collect::<Vec<_>>()
             }))
@@ -2198,6 +2209,46 @@ mod integration_tests {
         assert_path_call_count(&paths, &deployments_path(), 1);
         assert_path_call_count(&paths, &deployment_statuses_path(), 0);
         assert_path_call_count(&paths, &review_path(), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_retries_missing_gate_deployment_before_rejecting() {
+        let harness = Harness::new().await;
+
+        harness.mock_installation_token(201).await;
+        harness
+            .mock_workflow_run_path(".github/workflows/release.yml")
+            .await;
+        harness.mock_missing_gate_deployment().await;
+        harness.mock_review_response(204, None).await;
+        harness.mock_pending_deployments(false).await;
+
+        assert_no_content(
+            &harness
+                .enqueue(
+                    harness.webhook_request(
+                        "deployment_protection_rule",
+                        &harness.requested_payload(),
+                    ),
+                )
+                .await,
+        );
+        let messages = harness
+            .webhook_config
+            .deployment_review_queue
+            .take_messages();
+
+        assert_eq!(
+            harness.process_batch_with_receive_count(&messages, 1).await,
+            json!({ "batchItemFailures": [{ "itemIdentifier": "message-0" }] })
+        );
+        assert_path_call_count(&harness.received_paths().await, &review_path(), 0);
+
+        assert_eq!(
+            harness.process_batch_with_receive_count(&messages, 3).await,
+            json!({ "batchItemFailures": [] })
+        );
+        assert_path_call_count(&harness.received_paths().await, &review_path(), 1);
     }
 
     #[tokio::test]

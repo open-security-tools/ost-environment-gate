@@ -43,6 +43,8 @@ pub enum AppError {
     WorkflowJobLookupFailed,
     #[error("github deployment lookup failed")]
     DeploymentLookupFailed,
+    #[error("github deployment evidence is incomplete")]
+    DeploymentEvidenceIncomplete,
     #[error("deployment review queue is not configured")]
     DeploymentReviewQueueNotConfigured,
     #[error("deployment review queue is unavailable")]
@@ -77,6 +79,7 @@ impl AppError {
             Self::WorkflowRunLookupFailed => "workflow_run_lookup_failed",
             Self::WorkflowJobLookupFailed => "workflow_job_lookup_failed",
             Self::DeploymentLookupFailed => "deployment_lookup_failed",
+            Self::DeploymentEvidenceIncomplete => "deployment_evidence_incomplete",
             Self::DeploymentReviewQueueNotConfigured => "deployment_review_queue_not_configured",
             Self::DeploymentReviewQueueUnavailable => "deployment_review_queue_unavailable",
             Self::DeploymentProtectionReviewFailed => "deployment_protection_review_failed",
@@ -112,6 +115,7 @@ impl AppError {
             | Self::WorkflowRunLookupFailed
             | Self::WorkflowJobLookupFailed
             | Self::DeploymentLookupFailed
+            | Self::DeploymentEvidenceIncomplete
             | Self::DeploymentProtectionReviewFailed
             | Self::DeploymentProtectionReviewAmbiguous { .. } => StatusCode::BAD_GATEWAY,
         }
