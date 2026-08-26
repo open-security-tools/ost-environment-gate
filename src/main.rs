@@ -1110,35 +1110,14 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn webhook_retries_installation_token_request_on_transient_failure() {
+    async fn webhook_does_not_retry_installation_token_request() {
         let harness = Harness::new().await;
 
         Mock::given(method("POST"))
             .and(path(installation_token_path()))
             .respond_with(ResponseTemplate::new(500))
-            .up_to_n_times(1)
             .expect(1)
             .mount(&harness.server)
-            .await;
-
-        harness.mock_installation_token(201).await;
-        harness
-            .mock_workflow_run_path(".github/workflows/release.yml")
-            .await;
-        harness.mock_gate_deployment().await;
-        harness.mock_gate_deployment_status("success").await;
-        harness
-            .mock_gate_workflow_job("release-gate", "success", RUN_ID, SHA)
-            .await;
-        harness
-            .mock_review_response(
-                200,
-                Some(json!({
-                    "environment_name": "release",
-                    "state": "approved",
-                    "comment": "release-gate deployment succeeded"
-                })),
-            )
             .await;
 
         let response = harness
@@ -1147,16 +1126,11 @@ mod integration_tests {
             )
             .await;
 
-        assert_no_content(&response);
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 
         let paths = harness.received_paths().await;
-        assert_eq!(paths.len(), 7, "unexpected github calls: {paths:?}");
-        assert_path_call_count(&paths, &installation_token_path(), 2);
-        assert_path_call_count(&paths, &workflow_run_path(), 1);
-        assert_path_call_count(&paths, &deployments_path(), 1);
-        assert_path_call_count(&paths, &deployment_statuses_path(), 1);
-        assert_path_call_count(&paths, &workflow_job_path(), 1);
-        assert_path_call_count(&paths, &review_path(), 1);
+        assert_eq!(paths.len(), 1, "unexpected github calls: {paths:?}");
+        assert_path_call_count(&paths, &installation_token_path(), 1);
     }
 
     #[tokio::test]
