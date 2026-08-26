@@ -1,5 +1,5 @@
 target/
 .aws-sam/
-.env
-.env.local
+.env*
+!.env.example
 .secrets/
